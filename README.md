@@ -131,8 +131,10 @@ is for private, test-mode rehearsal only:
   failed-card grace (past_due) with polite dunning emails, and cancel downgrade
 - Automatic outreach sweeps on shared audit cooldowns: trial-ending nudges,
   failed-card dunning, and one-click batch beta invites (oldest leads first)
-- Daily WAL-safe SQLite backups from a dedicated compose service, with a drilled
-  restore script and runbook ([`docs/backup-restore.md`](docs/backup-restore.md))
+- Daily WAL-safe SQLite backups from a dedicated compose service, with mandatory
+  DB↔local-media recovery manifests, a drilled restore script, and a runbook
+  ([`docs/backup-restore.md`](docs/backup-restore.md)); S3/R2 still requires
+  provider-native versioned snapshot evidence
 - In-app launch operations runbook with preflight, smoke, dogfood, and share-link commands
 - Founder demo mode that seeds polished wedding, portrait, food & beverage, and real-estate sample studios — each with a processed showcase gallery (vision analyses, applied AI cull, delivery, and an album in client review), and every public demo tour links to its live seeded studio
 - Client action room that ranks every client next step across sign, pay, book, answer, review, download, and testimonial flows
@@ -354,9 +356,10 @@ invoice Checkout is not approved to process live customer funds.
    keep signup off and client invoice Checkout held.
 7. Confirm in test mode that the $40/month subscription has a 14-day trial. D2
    separately governs the connected-studio client-payment path.
-8. Follow D5 for durability: take and restore-drill the WAL-safe DB snapshot, copy DB
-   plus required media to a version-retained remote, and prove recovery from that
-   remote.
+8. Follow D5 for durability: take and restore-drill the WAL-safe DB snapshot plus
+   mandatory manifest, copy the DB, sidecar, and required media to a
+   version-retained remote, and prove recovery from that remote. S3/R2 remains held
+   until provider-native versioned object evidence replaces the local-media manifest.
 9. Run `docker compose up --build -d` only behind private ingress.
 10. Run `scripts/ci-smoke.sh`, `scripts/dogfood-hestia.sh`, internal `/healthz` and
     `/readyz`, and `scripts/hosted-preflight.sh` without `--url`; record the expected

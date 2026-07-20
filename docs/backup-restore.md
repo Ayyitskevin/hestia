@@ -1,8 +1,9 @@
 # Backups & restore
 
 Hestia's state is one SQLite file (`hestia.db`) plus the media directory, both on
-the `hestia-data` volume. Backups are automatic; restores are a two-command drill
-with production-path refusal, integrity checks, and post-restore verification.
+the `hestia-data` volume. Backups are automatic; restores require a compressed DB,
+its recovery-manifest sidecar, and the referenced media bytes. Production-path
+refusal, integrity checks, and DB↔media verification all run before the live DB moves.
 
 ## How backups run
 
@@ -10,10 +11,31 @@ with production-path refusal, integrity checks, and post-restore verification.
   start and then daily. It uses SQLite's online-backup API via python3 — safe
   against the live WAL database, no CLI dependency, no app downtime.
 - Backups land on the shared volume at `/data/backups/hestia-<stamp>.db.gz`,
-  newest `HESTIA_BACKUP_KEEP` kept (default 14).
-- **Failure is loud**: a failed backup (missing DB, bad data dir) crash-loops the
+  with a mandatory `.db.gz.manifest.json` sidecar. The newest
+  `HESTIA_BACKUP_KEEP` artifact+sidecar pairs are kept (default 14).
+- One backup holds an exclusive lock on the output directory through snapshot,
+  publication, orphan cleanup, and rotation; a concurrent backup refuses rather
+  than racing. It publishes the artifact first and the manifest last, so the
+  sidecar is the commit marker for a usable recovery set. An interrupted orphan
+  artifact is retained as evidence, but restore refuses it without its manifest.
+  The configured output pathname must continue to name the locked directory at
+  publication and completion; rename/replacement drift fails the run.
+- The manifest binds the compressed DB checksum to the exact original/thumbnail
+  files referenced by that DB snapshot. Declared counts, byte totals, paths,
+  checksums, and schema version are validated. A missing media mount, changed file,
+  missing DB reference, or inventory above the bounded limit refuses publication.
+- **Evidence boundary:** the manifest records one DB snapshot and the referenced
+  local-media bytes observed while it was built. It does not copy media, freeze all
+  application writes, or make the later off-site copy atomic. Destination versioning
+  and verification remain required.
+- **Failure is loud**: a failed backup (missing DB/media, bad data dir, unsupported
+  schema, or incomplete inventory) crash-loops the
   container. If `docker compose ps` shows `backup` restarting, investigate — do
   not ignore it.
+- Recovery-manifest generation currently supports `HESTIA_STORAGE_BACKEND=local`.
+  It refuses S3/R2 rather than pretending a local scan proves provider-held objects;
+  provider-native versioned snapshot evidence remains required before S3 recovery
+  can be called complete.
 - Host path to the artifacts:
   `docker volume inspect <project>_hestia-data` → `Mountpoint`, then `backups/`.
 
@@ -78,8 +100,8 @@ client galleries) is the irreplaceable half. The daily `backup` service snapshot
 **database** to `backups/`; the **media** blobs are not in those artifacts, so an
 off-site copy must carry both.
 
-`scripts/offsite-sync.sh` does exactly that — it pushes `backups/` *and* (for local
-storage) the media directory to an rclone remote:
+`scripts/offsite-sync.sh` pushes `backups/` (DB artifacts and their manifest
+sidecars) *and*, for local storage, the media directory to an rclone remote:
 
 ```sh
 # one-time: configure the remote (S3, B2, R2, Drive, SFTP…)
@@ -93,9 +115,10 @@ HESTIA_OFFSITE_REMOTE="s3:my-bucket/hestia" bash scripts/offsite-sync.sh
 object at the same path can replace prior remote bytes. D5 therefore requires
 destination-side versioning, object lock, or equivalent same-path retention in addition
 to remote verification and a freshness receipt. With **S3/R2 storage**, media already
-lives off-box and the script copies only DB backups. Current preflight accepts a remote
-or `HESTIA_MEDIA_DURABILITY_ACK`, but that configuration acknowledgment is not D5 launch
-evidence. Losing every gallery to a dead disk is not a footnote.
+lives off-box, but `backup.sh` currently refuses to produce a recovery manifest for
+that backend because it cannot prove provider object versions. Current preflight accepts
+a remote or `HESTIA_MEDIA_DURABILITY_ACK`, but that configuration acknowledgment is
+not D5 launch evidence. Losing every gallery to a dead disk is not a footnote.
 
 ## Production-path refusal (do not skip)
 
@@ -126,31 +149,69 @@ Scratch and staging restores never need the override. The automated drill
    ```sh
    docker compose stop hestia
    ```
-2. Confirm the artifact exists and is the one you intend (checksum / remote version id).
-3. Restore:
+2. Retrieve the DB artifact, its exact `.manifest.json` sidecar, and the protected
+   media objects. Confirm their remote object/version identities.
+3. Restore media into the target media directory **before** running `restore.sh`.
+   The script will not swap the DB until every DB-referenced media byte matches the
+   manifest. Keep the application and every other media writer stopped throughout:
+   the script pins the media directory and re-hashes the complete manifest-bound set
+   after installation, but it cannot atomically lock an arbitrary media filesystem.
+4. Restore:
    ```sh
    docker compose run --rm --no-deps --entrypoint bash backup \
      /app/scripts/restore.sh /data/backups/hestia-<stamp>.db.gz --allow-production
    ```
    Safety rails, in order:
-   - production-path refusal (see above)
-   - refuses while the app looks live (`hestia.db-wal` present) unless `--force`
+   - production-path refusal (see above); the data directory must already exist and
+     its final component cannot be a symlink
+   - resolves and pins the canonical target directory by file descriptor, takes an
+     exclusive restore lock, and refuses inode/path drift or a concurrent restore
+   - refuses while the app looks live (`hestia.db-wal` present), checking both before
+     and after manifest hashing, unless the explicit `--force-live-wal` override;
+     ambiguous `--force` is rejected
    - missing / unreadable backup → exit non-zero, **live DB untouched**
+   - missing, malformed, count-inconsistent, or checksum-invalid manifest → exit
+     non-zero, **live DB untouched**
    - corrupt gzip → exit non-zero, **live DB untouched**
    - empty backup / bare SQLite that passes `PRAGMA integrity_check` but is not Hestia
-     (no `schema_migrations`) → refused **before** any live rename
-   - unsupported / unknown schema version → refused **before** any live rename
+     (no `schema_migrations`) → refused **before** any live entry changes
+   - the complete migration ledger must be a recognized contiguous prefix with the
+     exact shipped migration names; unknown rows, gaps, name drift, and future
+     versions are refused **before** any live entry changes
      (`assert_restorable_backup` / `python -m hestia.recovery gate-backup`)
+   - the unpacked DB's exact original/thumbnail reference set must equal the manifest;
+     target media files must match every declared size and SHA-256
+   - after the candidate inode is pinned, every early refusal removes only this
+     run's inode-matched temporary candidate;
+     a replaced pathname is preserved as forensic evidence instead of being deleted
    - disk preflight: refuses when free space cannot hold the unpacked backup + safety copy
-   - writes via same-filesystem temp (`.restore-<stamp>.db`) + atomic `mv`
-   - pre-restore safety copy always under `$HESTIA_DATA_DIR/backups/` (same FS as the
-     live DB), even when `HESTIA_BACKUP_DIR` points at an off-box archive tree
-   - writes `.restore-in-progress` only **after** the schema gate passes (early
-     refusal does not leave a false interrupted marker); marker stores basename of
-     the artifact only (no full path / client path leakage)
+   - unpacks into an O_EXCL, mode-0600, randomized same-filesystem candidate; pins its
+     identity and rechecks identity, manifest hash, integrity, and schema immediately
+     at the swap boundary; the exact pinned inode is hard-linked into place or the
+     operation aborts and rolls back if its pathname was replaced
+   - pre-restore safety copies always live under `$HESTIA_DATA_DIR/backups/` (same FS
+     as the live DB), use collision-proof names, and are created with a non-overwriting
+     hard link even when `HESTIA_BACKUP_DIR` points at an off-box archive tree; the
+     safety directory is descriptor-pinned and identity-checked at each boundary.
+     The safety DB's identity, checksum, integrity, and schema are fingerprinted
+     before swap and must still match before and after an automatic relink
+   - after initial DB/media validation, writes a unique
+     `.restore-in-progress.<random>` marker before any live entry changes; final
+     boundary gates still run afterward. Final verification is the commit boundary:
+     rollback traps are disabled before a successful run removes only its own marker,
+     so a late signal cannot undo a verified restore without a marker. If marker
+     deletion is interrupted, the stale marker remains forensic evidence. Marker
+     content stores the artifact basename only (no client path leakage)
+   - post-swap DB identity/hash/integrity/schema and full artifact/manifest/media
+     verification are fatal; a failure removes the candidate and relinks the
+     pre-restore DB only when that safety fingerprint still verifies. Invalid
+     rollback evidence records `phase=rollback-failed` and is never reported as
+     a successful rollback
+   - `HUP`, `INT`, and `TERM` after swap use that same rollback path and record
+     the reason in the marker. `SIGKILL` and power loss are uncatchable: do not start
+     Hestia after either event until an operator has reconciled any
+     `.restore-in-progress.*` marker, `hestia.db`, and `pre-restore-*.db`
    - every run prints a `correlation_id=` you can grep in logs
-4. Restore **media** for the same recovery point (rclone pull, or object-store already
-   holds it when `HESTIA_STORAGE_BACKEND=s3`).
 5. Verify before opening the door:
    ```sh
    python -m hestia.recovery verify /data/hestia.db \
@@ -161,7 +222,7 @@ Scratch and staging restores never need the override. The automated drill
    ```
    Success looks like: `integrity_check=ok`, `ok=true`, empty `missing_blobs`, a
    `representative_gallery` with `first_blob_present=true`, and printed
-   `rto_ms` / `rpo_s` fields.
+   `elapsed_ms` / `artifact_age_s` fields labelled with their measurement kind.
 6. Start and smoke:
    ```sh
    docker compose start hestia
@@ -170,8 +231,10 @@ Scratch and staging restores never need the override. The automated drill
    ```
 7. Log in, open one known gallery, confirm bytes and client access.
 
-Bare-metal: same `restore.sh` with `HESTIA_DATA_DIR` pointing at the data dir (and the
-production override only when that path is live).
+Bare-metal: use the same `restore.sh` with `HESTIA_DATA_DIR` pointing at the data dir
+(and the production override only when that path is live). Run it as the Hestia service
+account, or explicitly restore the expected owner/group before restart: the installed
+mode-0600 DB is owned by the restore caller.
 
 ## Automated scratch drill
 
@@ -187,12 +250,13 @@ HESTIA_DRILL_REPORT=/tmp/drill-report.json bash scripts/restore-drill.sh
 The drill:
 
 1. Seeds a migrated source DB **with a published gallery and real JPEG media**.
-2. Takes an online backup and copies the compressed artifact.
+2. Takes an online backup and copies the compressed artifact plus mandatory manifest.
 3. Proves `HESTIA_DATA_DIR=./data` is **refused** without an override.
 4. Restores over different scratch state and keeps a pre-restore safety copy.
 5. Runs `python -m hestia.recovery verify` (SQLite integrity, schema support, tenant
    ownership, DB↔media consistency, representative gallery blob presence).
-6. Prints `restore drill OK` with `rto_ms`, `rpo_s`, and `correlation_id`.
+6. Prints `restore drill OK` with `synthetic_elapsed_ms`, `artifact_age_s`,
+   `generation_manifest=ok`, and `correlation_id`.
 
 It deliberately ignores your configured `HESTIA_DATA_DIR` and cannot touch live data.
 This synthetic proof catches script and schema compatibility regressions. It does not
@@ -203,15 +267,29 @@ replace the quarterly drill below, which must use a real off-site artifact.
 | Scenario | Expected behavior |
 |----------|-------------------|
 | Missing backup file | exit ≠ 0; target DB unchanged |
+| Missing/malformed/count-inconsistent manifest | exit ≠ 0; target DB unchanged |
+| Missing local media root with DB image references | backup refuses; no final artifact published |
+| Media inventory exceeds its bound | backup refuses; never emits a partial manifest |
+| Concurrent backup | second operation refuses; the first recovery set remains paired |
+| Configured backup directory renamed/replaced | backup refuses before publication or success; no false path claim |
 | Empty `.db` / empty `.db.gz` | exit ≠ 0; target DB unchanged (never install 0-byte) |
 | Corrupt gzip | exit ≠ 0; target DB unchanged |
 | Gzip of non-SQLite garbage | integrity/schema gate fails; target DB unchanged |
 | Non-Hestia SQLite (integrity ok, no ledger) | schema gate refuses; target DB unchanged |
-| Unsupported schema version (future ledger) | restore + verify refuse; target DB unchanged |
+| Unknown/gapped/name-drifted/future migration ledger | restore + verify refuse; target DB unchanged |
 | Partial media (DB row, missing blob) | `verify` → `ok=false`, `missing_blobs` listed |
 | Size mismatch (truncated blob) | `verify` → `ok=false`, `size_mismatches` listed |
 | Checksum mismatch vs source inventory | `verify --expected-checksums` → `checksum_mismatches` |
-| Interrupted restore (`.restore-in-progress`) | operator inspects; re-run restore after quiescing WAL |
+| Interrupted restore (`.restore-in-progress.*`) | marker is retained per attempt; operator inspects before cleanup |
+| Concurrent restore | second operation refuses on the target-directory lock |
+| Candidate changes after manifest validation | swap-boundary identity/hash gate refuses; live DB unchanged |
+| Candidate path renamed/replaced after its boundary gate | restore rolls back and preserves mismatched path evidence |
+| Manifest-bound media changes during restore | final full-set verification fails and the previous DB is relinked |
+| `HUP` / `INT` / `TERM` after swap, before the final commit boundary | fingerprint-valid previous DB is relinked; marker records the signal reason |
+| Signal after the final commit boundary | verified restored DB remains installed; marker deletion may be incomplete, so reconcile any retained marker |
+| Safety DB changed before rollback | no false success; marker records `rollback-failed` for operator recovery |
+| `SIGKILL` / power loss | no automatic guarantee; operator reconciles marker, live DB, and safety copy before restart |
+| Fatal post-swap verification | valid safety DB is relinked; otherwise rollback fails loud; exit ≠ 0 |
 | Insufficient disk (preflight) | exit ≠ 0 before any live rename |
 | Accidental `./data` / `/data` target | refused without `--allow-production` |
 
@@ -285,13 +363,16 @@ Data rollback (when a bad migration or bad write corrupted state):
 
 ```sh
 docker compose stop hestia
-# Prefer the pre-restore safety copy written just before the last restore, or a
-# known-good off-site artifact:
-bash scripts/restore.sh /data/backups/pre-restore-<stamp>.db --allow-production
-# or: bash scripts/restore.sh /data/backups/hestia-<good>.db.gz --allow-production
+# Use a known-good artifact + matching manifest + already-restored media.
+bash scripts/restore.sh /data/backups/hestia-<good>.db.gz --allow-production
 python -m hestia.recovery verify /data/hestia.db --media-dir /data/media --require-media
 docker compose start hestia
 ```
+
+`pre-restore-*.db` remains valuable DB-only forensic/safety evidence, but it has no
+media sidecar and is not accepted by the default restore path. Do not present it as a
+complete recovery set. Reusing it requires separately reconstructing and independently
+reviewing matching media evidence.
 
 Forward-only migrations never rewrite history: if the bad release applied a new
 `NNNN_*.sql`, rolling the image back without a data restore leaves the ledger ahead of
@@ -310,8 +391,9 @@ the code. Prefer **restore-to-known-good backup** over hand-editing `schema_migr
 ## Quarterly drill checklist
 
 - [ ] Select and download a real versioned DB artifact from the approved **remote**
-      destination; record its remote object/version identity. A live-volume or local
-      `/data/backups` file is not the quarterly D5 source.
+      destination together with its exact manifest sidecar; record both remote
+      object/version identities. A live-volume or local `/data/backups` file is not
+      the quarterly D5 source.
 - [ ] Restore that downloaded artifact on a scratch `HESTIA_DATA_DIR` (or staging) —
       never make production your first restore under pressure.
 - [ ] Recover required media from the same remote protection set and verify one known

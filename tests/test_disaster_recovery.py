@@ -13,6 +13,8 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -91,12 +93,15 @@ def _quiesce_db(db_path: Path) -> None:
 
 def _backup(data_dir: Path, backup_dir: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "media").mkdir(parents=True, exist_ok=True)
     _quiesce_db(data_dir / "hestia.db")
     env = {
         **os.environ,
         "HESTIA_DATA_DIR": str(data_dir),
         "HESTIA_BACKUP_DIR": str(backup_dir),
         "HESTIA_BACKUP_KEEP": "5",
+        "HESTIA_MEDIA_DIR": str(data_dir / "media"),
+        "HESTIA_STORAGE_BACKEND": "local",
     }
     subprocess.run(["bash", str(BACKUP_SH)], cwd=REPO, env=env, check=True, capture_output=True)
     artifacts = sorted(backup_dir.glob("hestia-*.db.gz"))
@@ -111,7 +116,9 @@ def _restore(
     backup_dir: Path | None = None,
     allow_production: bool = False,
     force: bool = False,
-) -> subprocess.CompletedProcess:
+    manifest: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "HESTIA_DATA_DIR": str(data_dir)}
     # Never inherit a production-restore override unless the test asks for it.
     env.pop("HESTIA_ALLOW_PRODUCTION_RESTORE", None)
@@ -119,12 +126,151 @@ def _restore(
         env["HESTIA_ALLOW_PRODUCTION_RESTORE"] = "1"
     if backup_dir is not None:
         env["HESTIA_BACKUP_DIR"] = str(backup_dir)
+    if extra_env is not None:
+        env.update(extra_env)
     args = ["bash", str(RESTORE_SH), str(artifact)]
     if force:
         args.append("--force")
     if allow_production:
         args.append("--allow-production")
+    if manifest is not None:
+        args.extend(["--manifest", str(manifest)])
     return subprocess.run(args, cwd=REPO, env=env, capture_output=True, text=True)
+
+
+def _placeholder_manifest(artifact: Path) -> Path:
+    """Readable sidecar that lets malformed DB fixtures reach their named early gate."""
+    manifest = Path(f"{artifact}.manifest.json")
+    manifest.write_text("{}\n", encoding="utf-8")
+    return manifest
+
+
+def _python_shim(tmp_path: Path, *, mode: str, sentinel: Path) -> dict[str, str]:
+    """Intercept selected recovery CLI calls without adding production test hooks."""
+    shim_dir = tmp_path / f"python-shim-{mode}"
+    shim_dir.mkdir()
+    shim = shim_dir / "python3"
+    shim.write_text(
+        f"""#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+mode = os.environ["HESTIA_TEST_SHIM_MODE"]
+sentinel = Path(os.environ["HESTIA_TEST_SHIM_SENTINEL"])
+is_candidate = args[:3] == ["-m", "hestia.recovery", "candidate-verify"]
+if mode == "delay-boundary" and is_candidate and ".restore-candidate." in args[3]:
+    sentinel.write_text("ready", encoding="utf-8")
+    time.sleep(1.0)
+elif mode == "delay-manifest" and args[:3] == ["-m", "hestia.recovery", "manifest-verify"]:
+    sentinel.write_text("ready", encoding="utf-8")
+    time.sleep(1.0)
+elif mode == "delay-post-swap" and is_candidate and args[3].endswith("/hestia.db"):
+    sentinel.write_text("ready", encoding="utf-8")
+    time.sleep(1.0)
+elif (
+    mode == "delay-backup-snapshot"
+    and len(args) == 3
+    and args[0] == "-"
+    and Path(args[1]).name == "hestia.db"
+):
+    sentinel.write_text("ready", encoding="utf-8")
+    time.sleep(1.0)
+elif (
+    mode == "retarget-safety"
+    and len(args) == 3
+    and args[0] == "-"
+    and Path(args[1]).name == "backups"
+):
+    safety = Path(args[1])
+    safety.rename(safety.with_name("backups-pinned"))
+    safety.mkdir()
+    sentinel.write_text("ready", encoding="utf-8")
+elif (
+    mode in {"replace-after-boundary", "rename-after-boundary"}
+    and is_candidate
+    and ".restore-candidate." in args[3]
+):
+    import subprocess
+
+    completed = subprocess.run(
+        [os.environ["HESTIA_REAL_PYTHON"], *args],
+        pass_fds=(6, 7, 8, 9),
+    )
+    if completed.returncode == 0:
+        candidate = Path(args[3])
+        if mode == "replace-after-boundary":
+            candidate.unlink(missing_ok=True)
+        else:
+            candidate.rename(candidate.with_name(f"{{candidate.name}}.moved"))
+        candidate.write_bytes(b"pathname replacement after successful boundary check")
+        sentinel.write_text("ready", encoding="utf-8")
+    raise SystemExit(completed.returncode)
+elif mode == "fail-post-swap" and is_candidate and args[3].endswith("/hestia.db"):
+    print("injected post-swap verification failure", file=sys.stderr)
+    raise SystemExit(86)
+os.execv(os.environ["HESTIA_REAL_PYTHON"], [os.environ["HESTIA_REAL_PYTHON"], *args])
+""",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return {
+        "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}",
+        "HESTIA_REAL_PYTHON": sys.executable,
+        "HESTIA_TEST_SHIM_MODE": mode,
+        "HESTIA_TEST_SHIM_SENTINEL": str(sentinel),
+    }
+
+
+def _command_shim(
+    tmp_path: Path,
+    *,
+    command: str,
+    body: str,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Install one disposable command ahead of the real tools on PATH."""
+    shim_dir = tmp_path / f"{command}-shim"
+    shim_dir.mkdir()
+    shim = shim_dir / command
+    shim.write_text(
+        "#!/usr/bin/env bash\nset -eu\n" + body.rstrip() + "\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return {
+        "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}",
+        **(extra_env or {}),
+    }
+
+
+def _wait_for(path: Path, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+
+def _start_restore(
+    data_dir: Path,
+    artifact: Path,
+    *,
+    extra_env: dict[str, str],
+) -> subprocess.Popen[str]:
+    env = {**os.environ, "HESTIA_DATA_DIR": str(data_dir), **extra_env}
+    env.pop("HESTIA_ALLOW_PRODUCTION_RESTORE", None)
+    return subprocess.Popen(
+        ["bash", str(RESTORE_SH), str(artifact)],
+        cwd=REPO,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
 
 
 # ── production path refusal ─────────────────────────────────────────────────
@@ -195,6 +341,23 @@ def test_restore_sh_refuses_repo_data_dir(tmp_path, monkeypatch):
     # Prove refusal by checking no pre-restore safety copy was created under data/backups
     # for this run with our stamp pattern is hard; instead: exit non-zero is enough plus
     # the error text. Also: a missing backup file is a different code path tested below.
+
+
+def test_restore_rejects_retargetable_data_dir_symlink(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    actual_target = tmp_path / "actual-target"
+    before = _seed_target_with_tenant(actual_target)
+    alias = tmp_path / "retargetable-alias"
+    alias.symlink_to(actual_target, target_is_directory=True)
+
+    result = _restore(alias, artifact)
+
+    assert result.returncode != 0
+    assert "symlinked restore data dir" in (result.stdout + result.stderr)
+    assert (actual_target / "hestia.db").read_bytes() == before
+    assert not list((actual_target / "backups").glob("pre-restore-*.db"))
 
 
 # ── happy path verification ─────────────────────────────────────────────────
@@ -317,11 +480,15 @@ def test_restore_corrupt_gzip_leaves_target_untouched(tmp_path):
     create_tenant(conn, name="Pre-existing", shoot_type="other")
     conn.commit()
     conn.close()
+    _quiesce_db(db)
     before = db.read_bytes()
     bogus = tmp_path / "bad.db.gz"
     bogus.write_bytes(b"not-a-gzip-stream-at-all")
+    _placeholder_manifest(bogus)
     result = _restore(target, bogus)
     assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "failed to decompress backup" in combined
     assert db.read_bytes() == before
     # No half-applied main DB rename.
     assert not list(target.glob("pre-restore-*.db"))
@@ -336,18 +503,23 @@ def test_restore_corrupt_sqlite_payload_leaves_target_untouched(tmp_path):
     create_tenant(conn, name="Pre-existing", shoot_type="other")
     conn.commit()
     conn.close()
+    _quiesce_db(db)
     before = db.read_bytes()
     # Valid gzip wrapping non-SQLite garbage → integrity_check fails.
     artifact = tmp_path / "garbage.db.gz"
     with gzip.open(artifact, "wb") as fh:
         fh.write(b"SQLite format 3\x00this is not a real database payload" + b"\x00" * 200)
+    _placeholder_manifest(artifact)
     result = _restore(target, artifact)
     assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "backup failed integrity/schema gate" in combined
     assert db.read_bytes() == before
 
 
 def _seed_target_with_tenant(target: Path, name: str = "Pre-existing") -> bytes:
     target.mkdir(parents=True, exist_ok=True)
+    (target / "media").mkdir(parents=True, exist_ok=True)
     db = target / "hestia.db"
     init_db(db)
     conn = connect(db)
@@ -358,6 +530,37 @@ def _seed_target_with_tenant(target: Path, name: str = "Pre-existing") -> bytes:
     return db.read_bytes()
 
 
+def test_missing_media_after_unpack_removes_owned_candidate(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    (target / "media").rmdir()
+
+    result = _restore(target, artifact)
+
+    assert result.returncode != 0
+    assert "recovery media directory missing" in (result.stdout + result.stderr)
+    assert (target / "hestia.db").read_bytes() == before
+    assert not list(target.glob(".restore-candidate.*"))
+
+
+def test_candidate_initialization_failure_removes_owned_candidate(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    extra_env = _command_shim(tmp_path, command="date", body="exit 7")
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    assert result.returncode != 0
+    assert (target / "hestia.db").read_bytes() == before
+    assert not list(target.glob(".restore-candidate.*"))
+
+
 def test_restore_empty_gzip_leaves_target_byte_identical(tmp_path):
     """Empty .db.gz must not replace the live DB (integrity_check alone would pass 0-byte unpack)."""
     target = tmp_path / "target"
@@ -366,12 +569,14 @@ def test_restore_empty_gzip_leaves_target_byte_identical(tmp_path):
     empty_gz = tmp_path / "empty.db.gz"
     with gzip.open(empty_gz, "wb") as fh:
         fh.write(b"")
+    _placeholder_manifest(empty_gz)
     result = _restore(target, empty_gz, backup_dir=safety)
     assert result.returncode != 0, result.stdout + result.stderr
+    assert "empty backup file" in (result.stdout + result.stderr)
     assert (target / "hestia.db").read_bytes() == before
     assert not list(safety.glob("pre-restore-*.db"))
     # Gate failed early — no interrupted-restore marker and no safety move.
-    assert not (target / ".restore-in-progress").exists()
+    assert not list(target.glob(".restore-in-progress.*"))
     assert (
         not list((target / "backups").glob("pre-restore-*.db"))
         if (target / "backups").exists()
@@ -385,11 +590,13 @@ def test_restore_empty_raw_db_leaves_target_byte_identical(tmp_path):
     before = _seed_target_with_tenant(target)
     empty_db = tmp_path / "empty.db"
     empty_db.write_bytes(b"")
+    _placeholder_manifest(empty_db)
     result = _restore(target, empty_db, backup_dir=safety)
     assert result.returncode != 0, result.stdout + result.stderr
+    assert "empty backup file" in (result.stdout + result.stderr)
     assert (target / "hestia.db").read_bytes() == before
     assert not list(safety.glob("pre-restore-*.db"))
-    assert not (target / ".restore-in-progress").exists()
+    assert not list(target.glob(".restore-in-progress.*"))
 
 
 def test_restore_non_hestia_sqlite_leaves_target_byte_identical(tmp_path):
@@ -410,16 +617,427 @@ def test_restore_non_hestia_sqlite_leaves_target_byte_identical(tmp_path):
     artifact = tmp_path / "foreign.db.gz"
     with gzip.open(artifact, "wb") as fh:
         fh.write(foreign.read_bytes())
+    _placeholder_manifest(artifact)
     result = _restore(target, artifact, backup_dir=tmp_path / "safety")
     assert result.returncode != 0, result.stdout + result.stderr
     combined = (result.stdout + result.stderr).lower()
-    assert "schema" in combined or "refused" in combined or "hestia" in combined
+    assert "schema_migrations" in combined
     assert (target / "hestia.db").read_bytes() == before
     assert not list((tmp_path / "safety").glob("pre-restore-*.db"))
 
 
-def test_restore_unsupported_schema_leaves_target_byte_identical(tmp_path):
-    """Future ledger version that still integrity-checks must not install via restore.sh."""
+def test_restore_rechecks_candidate_after_manifest_validation(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target)
+    sentinel = tmp_path / "boundary-ready"
+    extra_env = _python_shim(tmp_path, mode="delay-boundary", sentinel=sentinel)
+    process = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+    candidates = list(target.glob(".restore-candidate.*.db"))
+    assert len(candidates) == 1
+    candidates[0].write_bytes(b"tampered after manifest verification")
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "identity_changed" in output or "checksum_mismatch" in output
+    assert (target / "hestia.db").read_bytes() == before
+    assert not list((target / "backups").glob("pre-restore-*.db"))
+
+
+def test_restore_lock_refuses_concurrent_operation(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    _seed_target_with_tenant(target)
+    sentinel = tmp_path / "manifest-running"
+    extra_env = _python_shim(tmp_path, mode="delay-manifest", sentinel=sentinel)
+    first = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+
+    second = _restore(target, artifact)
+    first_output, _ = first.communicate(timeout=10)
+
+    assert second.returncode != 0
+    assert "another restore holds the target lock" in (second.stdout + second.stderr)
+    assert first.returncode == 0, first_output
+    assert len(list((target / "backups").glob("pre-restore-*.db"))) == 1
+
+
+def test_backup_lock_serializes_publication_and_cleanup(tmp_path):
+    source = tmp_path / "source"
+    _seed_db_with_media(source / "hestia.db", source / "media")
+    _quiesce_db(source / "hestia.db")
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    sentinel = tmp_path / "backup-snapshot-running"
+    shim_env = _python_shim(
+        tmp_path,
+        mode="delay-backup-snapshot",
+        sentinel=sentinel,
+    )
+    base_env = {
+        **os.environ,
+        "HESTIA_DATA_DIR": str(source),
+        "HESTIA_BACKUP_DIR": str(backup_dir),
+        "HESTIA_BACKUP_KEEP": "5",
+        "HESTIA_MEDIA_DIR": str(source / "media"),
+        "HESTIA_STORAGE_BACKEND": "local",
+    }
+    first = subprocess.Popen(
+        ["bash", str(BACKUP_SH)],
+        cwd=REPO,
+        env={**base_env, **shim_env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    _wait_for(sentinel)
+
+    second = subprocess.run(
+        ["bash", str(BACKUP_SH)],
+        cwd=REPO,
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    first_output, _ = first.communicate(timeout=10)
+
+    assert second.returncode != 0
+    assert "another backup holds the output lock" in (second.stdout + second.stderr)
+    assert first.returncode == 0, first_output
+    artifacts = list(backup_dir.glob("hestia-*.db.gz"))
+    assert len(artifacts) == 1
+    assert Path(f"{artifacts[0]}.manifest.json").is_file()
+
+
+def test_backup_refuses_configured_output_directory_drift(tmp_path):
+    source = tmp_path / "source"
+    _seed_db_with_media(source / "hestia.db", source / "media")
+    _quiesce_db(source / "hestia.db")
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    renamed_dir = tmp_path / "backups-pinned"
+    sentinel = tmp_path / "backup-snapshot-running"
+    shim_env = _python_shim(
+        tmp_path,
+        mode="delay-backup-snapshot",
+        sentinel=sentinel,
+    )
+    env = {
+        **os.environ,
+        **shim_env,
+        "HESTIA_DATA_DIR": str(source),
+        "HESTIA_BACKUP_DIR": str(backup_dir),
+        "HESTIA_BACKUP_KEEP": "5",
+        "HESTIA_MEDIA_DIR": str(source / "media"),
+        "HESTIA_STORAGE_BACKEND": "local",
+    }
+    process = subprocess.Popen(
+        ["bash", str(BACKUP_SH)],
+        cwd=REPO,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    _wait_for(sentinel)
+    backup_dir.rename(renamed_dir)
+    backup_dir.mkdir()
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "output directory inode/path drift" in output
+    assert not list(backup_dir.iterdir())
+    assert not list(renamed_dir.glob("hestia-*.db.gz"))
+    assert not list(renamed_dir.glob("*.tmp"))
+
+
+def test_restore_rejects_safety_directory_retarget_after_open(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target)
+    sentinel = tmp_path / "safety-retargeted"
+    extra_env = _python_shim(tmp_path, mode="retarget-safety", sentinel=sentinel)
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    assert result.returncode != 0
+    assert sentinel.is_file()
+    assert "safety directory changed" in (result.stdout + result.stderr)
+    assert (target / "hestia.db").read_bytes() == before
+    assert not list((target / "backups-pinned").glob("pre-restore-*.db"))
+
+
+def test_media_drift_after_initial_manifest_gate_rolls_back(tmp_path):
+    source = tmp_path / "source"
+    seed = _seed_db_with_media(source / "hestia.db", source / "media")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target)
+    shutil.copytree(source / "media", target / "media", dirs_exist_ok=True)
+    sentinel = tmp_path / "boundary-ready-for-media-drift"
+    extra_env = _python_shim(tmp_path, mode="delay-boundary", sentinel=sentinel)
+    process = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+    (target / "media" / seed["storage_key"]).unlink()
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "media" in output.lower()
+    assert (target / "hestia.db").read_bytes() == before
+    assert "phase=rolled-back" in next(target.glob(".restore-in-progress.*")).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_sigterm_after_install_rolls_back_unverified_database(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "post-swap-running"
+    extra_env = _python_shim(tmp_path, mode="delay-post-swap", sentinel=sentinel)
+    process = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+    process.terminate()
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "previous database rolled back" in output
+    assert (target / "hestia.db").read_bytes() == before
+    marker = next(target.glob(".restore-in-progress.*"))
+    marker_text = marker.read_text(encoding="utf-8")
+    assert "phase=rolled-back" in marker_text
+    assert "reason=signal-term" in marker_text
+
+
+def test_sigterm_after_commit_boundary_never_rolls_back_verified_database(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "marker-delete-started"
+    real_rm = shutil.which("rm")
+    assert real_rm is not None
+    extra_env = _command_shim(
+        tmp_path,
+        command="rm",
+        body="""
+for arg in "$@"; do
+  case "$arg" in
+    *".restore-in-progress."*)
+      : > "$HESTIA_TEST_SHIM_SENTINEL"
+      sleep 1
+      ;;
+  esac
+done
+exec "$HESTIA_REAL_RM" "$@"
+""",
+        extra_env={
+            "HESTIA_REAL_RM": real_rm,
+            "HESTIA_TEST_SHIM_SENTINEL": str(sentinel),
+        },
+    )
+    process = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+    process.terminate()
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "previous database rolled back" not in output
+    names = {
+        row[0] for row in sqlite3.connect(target / "hestia.db").execute("SELECT name FROM tenants")
+    }
+    assert names == {"Recovery Source"}
+
+
+def test_tampered_safety_copy_cannot_report_successful_rollback(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "post-swap-running"
+    extra_env = _python_shim(tmp_path, mode="delay-post-swap", sentinel=sentinel)
+    process = _start_restore(target, artifact, extra_env=extra_env)
+    _wait_for(sentinel)
+    safety = next((target / "backups").glob("pre-restore-*.db"))
+    safety.write_bytes(b"tampered rollback bytes")
+    process.terminate()
+
+    output, _ = process.communicate(timeout=10)
+
+    assert process.returncode != 0
+    assert "previous database rolled back" not in output
+    assert "automatic restore rollback failed" in output
+    assert not (target / "hestia.db").exists()
+    marker = next(target.glob(".restore-in-progress.*"))
+    assert "phase=rollback-failed" in marker.read_text(encoding="utf-8")
+
+
+def test_candidate_path_replacement_after_boundary_rolls_back(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Pinned Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "candidate-path-replaced"
+    extra_env = _python_shim(
+        tmp_path,
+        mode="replace-after-boundary",
+        sentinel=sentinel,
+    )
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    assert result.returncode != 0
+    assert sentinel.is_file()
+    assert "exact restore candidate install refused" in result.stderr
+    assert (target / "hestia.db").read_bytes() == before
+    evidence = list(target.glob(".restore-candidate.*.db"))
+    assert len(evidence) == 1
+    assert evidence[0].read_bytes() == b"pathname replacement after successful boundary check"
+    marker = next(target.glob(".restore-in-progress.*"))
+    assert "phase=rolled-back" in marker.read_text(encoding="utf-8")
+
+
+def test_candidate_rename_and_replacement_preserves_evidence_and_rolls_back(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "candidate-renamed-and-replaced"
+    extra_env = _python_shim(
+        tmp_path,
+        mode="rename-after-boundary",
+        sentinel=sentinel,
+    )
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    assert result.returncode != 0
+    assert sentinel.is_file()
+    assert "path_drift_after_boundary" in result.stderr
+    assert "preserving evidence" in result.stderr
+    assert (target / "hestia.db").read_bytes() == before
+    evidence = list(target.glob(".restore-candidate.*"))
+    assert len(evidence) == 2
+    assert any(path.suffix == ".moved" for path in evidence)
+    assert any(
+        path.read_bytes() == b"pathname replacement after successful boundary check"
+        for path in evidence
+    )
+    marker = next(target.glob(".restore-in-progress.*"))
+    assert "phase=rolled-back" in marker.read_text(encoding="utf-8")
+
+
+def test_no_prior_database_post_swap_failure_is_labeled_accurately(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "empty-target"
+    target.mkdir()
+    shutil.copytree(source / "media", target / "media")
+    sentinel = tmp_path / "unused-post-swap"
+    extra_env = _python_shim(tmp_path, mode="fail-post-swap", sentinel=sentinel)
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    assert result.returncode != 0
+    assert not (target / "hestia.db").exists()
+    marker = next(target.glob(".restore-in-progress.*"))
+    assert "phase=post-swap-aborted" in marker.read_text(encoding="utf-8")
+
+
+def test_post_swap_verification_failure_rolls_back_previous_db(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    sentinel = tmp_path / "unused-post-swap"
+    extra_env = _python_shim(tmp_path, mode="fail-post-swap", sentinel=sentinel)
+
+    result = _restore(target, artifact, extra_env=extra_env)
+
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "injected post-swap verification failure" in combined
+    assert "previous database rolled back" in combined
+    assert (target / "hestia.db").read_bytes() == before
+    assert len(list((target / "backups").glob("pre-restore-*.db"))) == 1
+    markers = list(target.glob(".restore-in-progress.*"))
+    assert len(markers) == 1
+    assert "phase=rolled-back" in markers[0].read_text(encoding="utf-8")
+
+
+def test_same_stamp_restores_never_overwrite_safety_copy(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    artifact = _backup(source, tmp_path / "backups")
+    target = tmp_path / "target"
+    before = _seed_target_with_tenant(target, name="Original Target")
+    date_dir = tmp_path / "fixed-date-bin"
+    date_dir.mkdir()
+    date_shim = date_dir / "date"
+    date_shim.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+if sys.argv[1:] == ["+%Y%m%d-%H%M%S"]:
+    print("20000101-000000")
+else:
+    os.execv("/usr/bin/date", ["date", *sys.argv[1:]])
+""",
+        encoding="utf-8",
+    )
+    date_shim.chmod(0o755)
+    extra_env = {"PATH": f"{date_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    first = _restore(target, artifact, extra_env=extra_env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    first_safety = list((target / "backups").glob("pre-restore-20000101-000000-*.db"))
+    assert len(first_safety) == 1
+    assert first_safety[0].read_bytes() == before
+    _quiesce_db(target / "hestia.db")
+
+    second = _restore(target, artifact, extra_env=extra_env)
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    all_safety = list((target / "backups").glob("pre-restore-20000101-000000-*.db"))
+    assert len(all_safety) == 2
+    assert first_safety[0].read_bytes() == before
+
+
+def test_backup_rotation_removes_orphan_final_manifest(tmp_path):
+    source = tmp_path / "source"
+    _seed_target_with_tenant(source, name="Recovery Source")
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    orphan = backup_dir / "hestia-orphan.db.gz.manifest.json"
+    orphan.write_text("{}\n", encoding="utf-8")
+
+    _backup(source, backup_dir)
+
+    assert not orphan.exists()
+
+
+def test_backup_refuses_unsupported_schema_without_publishing_artifact(tmp_path):
+    """A future ledger must not become a manifest-backed recovery artifact."""
     target = tmp_path / "target"
     before = _seed_target_with_tenant(target)
 
@@ -434,15 +1052,30 @@ def test_restore_unsupported_schema_leaves_target_byte_identical(tmp_path):
     )
     conn.commit()
     conn.close()
-    # Also force MAX(version) to be the unsupported one: MAX of text versions —
-    # 9999 is max lexicographically among 0001..9999 for zero-padded 4-digit.
-    # assert_supported_schema checks the MAX(version) is in known set.
-    artifact = _backup(source, tmp_path / "bak")
-    result = _restore(target, artifact, backup_dir=tmp_path / "safety")
+    # The full-ledger gate rejects this row even if a later implementation stops
+    # relying on lexicographic MAX(version).
+    backup_dir = tmp_path / "bak"
+    backup_dir.mkdir()
+    (source / "media").mkdir()
+    env = {
+        **os.environ,
+        "HESTIA_DATA_DIR": str(source),
+        "HESTIA_MEDIA_DIR": str(source / "media"),
+        "HESTIA_BACKUP_DIR": str(backup_dir),
+        "HESTIA_STORAGE_BACKEND": "local",
+    }
+    result = subprocess.run(
+        ["bash", str(BACKUP_SH)],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert result.returncode != 0, result.stdout + result.stderr
     assert "unsupported" in (result.stdout + result.stderr).lower()
     assert (target / "hestia.db").read_bytes() == before
-    assert not list((tmp_path / "safety").glob("pre-restore-*.db"))
+    assert not list(backup_dir.glob("hestia-*.db.gz"))
+    assert not list(backup_dir.glob("hestia-*.manifest.json"))
 
 
 def test_verify_refuses_unsupported_schema_version(tmp_path):
@@ -460,6 +1093,37 @@ def test_verify_refuses_unsupported_schema_version(tmp_path):
     report = verify_restored_database(db)
     assert report.ok is False
     assert any("unsupported schema" in f for f in report.failures)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        ("unknown-lower-version", "unsupported schema"),
+        ("missing-intermediate-version", "ledger gap"),
+        ("migration-name-drift", "name mismatch"),
+    ],
+)
+def test_restore_gate_validates_complete_migration_ledger(tmp_path, mutation, expected):
+    db = tmp_path / "hestia.db"
+    init_db(db)
+    conn = connect(db)
+    if mutation == "unknown-lower-version":
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+            ("0000", "0000_unknown_rogue_migration"),
+        )
+    elif mutation == "missing-intermediate-version":
+        conn.execute("DELETE FROM schema_migrations WHERE version = '0030'")
+    else:
+        conn.execute(
+            "UPDATE schema_migrations SET name = ? WHERE version = '0030'",
+            ("0030_wrong_name",),
+        )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(RecoveryError, match=expected):
+        assert_restorable_backup(db)
 
 
 def test_checksum_mismatch_fails_consistency(tmp_path):
@@ -505,10 +1169,7 @@ def test_assert_restorable_backup_accepts_real_hestia_db(tmp_path):
 
 
 def test_interrupted_restore_marker_and_live_db_intact(tmp_path):
-    """A leftover .restore-*.db / in-progress marker must not be treated as success.
-
-    Simulate an interrupted unpack: marker present, temp present, live DB unchanged.
-    """
+    """A prior operation's unique marker is never overwritten by a later restore."""
     target = tmp_path / "target"
     target.mkdir()
     db = target / "hestia.db"
@@ -518,22 +1179,21 @@ def test_interrupted_restore_marker_and_live_db_intact(tmp_path):
     conn.commit()
     conn.close()
     before = db.read_bytes()
-    (target / ".restore-in-progress").write_text(
-        "correlation_id=deadbeef\nstamp=interrupted\n", encoding="utf-8"
-    )
-    (target / ".restore-20990101-000000.db").write_bytes(b"partial")
-    # Operator recovery: refuse to claim success while marker exists; live DB intact.
-    assert (target / ".restore-in-progress").is_file()
+    stale_marker = target / ".restore-in-progress.stale"
+    stale_marker.write_text("correlation_id=deadbeef\nstamp=interrupted\n", encoding="utf-8")
+    (target / ".restore-candidate.stale.db").write_bytes(b"partial")
+    assert stale_marker.is_file()
     assert db.read_bytes() == before
-    # Running restore with a good artifact should succeed and clear the marker.
+    # A later restore clears only its own marker and preserves prior forensic evidence.
     source = tmp_path / "src"
     source.mkdir()
     _seed_db_with_media(source / "hestia.db", source / "media", name="After Repair")
     artifact = _backup(source, tmp_path / "bak")
+    shutil.copytree(source / "media", target / "media", dirs_exist_ok=True)
     _quiesce_db(target / "hestia.db")
     result = _restore(target, artifact, backup_dir=tmp_path / "safety")
     assert result.returncode == 0, result.stderr
-    assert not (target / ".restore-in-progress").exists()
+    assert list(target.glob(".restore-in-progress.*")) == [stale_marker]
     names = {r[0] for r in sqlite3.connect(db).execute("SELECT name FROM tenants")}
     assert names == {"After Repair"}
 
@@ -596,6 +1256,7 @@ def test_restore_drill_script_green(tmp_path):
     combined = result.stdout + result.stderr
     assert "restore drill OK" in combined
     assert "integrity=ok" in combined
+    assert "generation_manifest=ok" in combined
     assert "correlation_id=" in combined
     assert "synthetic_elapsed_ms=" in combined
     assert "artifact_age_s=" in combined

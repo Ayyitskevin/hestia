@@ -19,6 +19,8 @@ services:
     build: .
     environment:
       HESTIA_DATA_DIR: /data
+      HESTIA_MEDIA_DIR: /data/media
+      HESTIA_STORAGE_BACKEND: ${HESTIA_STORAGE_BACKEND:-local}
       HESTIA_BACKUP_KEEP: ${HESTIA_BACKUP_KEEP:-14}
     volumes:
       - hestia-data:/data

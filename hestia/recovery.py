@@ -16,13 +16,15 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .obs import new_request_id
@@ -35,6 +37,11 @@ _PRODUCTION_ABS_MARKERS = (
     Path("/srv/hestia/data"),
     Path("/var/lib/hestia/data"),
 )
+
+MANIFEST_FORMAT_VERSION = 1
+MANIFEST_FILENAME_SUFFIX = ".manifest.json"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_GENERATION_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _cwd_default_data_paths() -> tuple[Path, ...]:
@@ -87,13 +94,19 @@ class ConsistencyReport:
     orphan_blobs: list[str] = field(default_factory=list)
     size_mismatches: list[dict[str, Any]] = field(default_factory=list)
     checksum_mismatches: list[dict[str, Any]] = field(default_factory=list)
+    query_errors: list[str] = field(default_factory=list)
     tenant_ids: list[str] = field(default_factory=list)
     gallery_count: int = 0
     published_gallery_count: int = 0
 
     @property
     def ok(self) -> bool:
-        return not self.missing_blobs and not self.size_mismatches and not self.checksum_mismatches
+        return (
+            not self.missing_blobs
+            and not self.size_mismatches
+            and not self.checksum_mismatches
+            and not self.query_errors
+        )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -251,6 +264,39 @@ def assert_safe_restore_target(
     return target
 
 
+def assert_stable_restore_target(
+    data_dir: str | Path,
+    *,
+    allow_production: bool = False,
+    correlation_id: str | None = None,
+) -> Path:
+    """Resolve a restore target that can be pinned safely for the whole operation.
+
+    The restore entry point refuses a data-dir symlink instead of validating its
+    current destination and then continuing through a retargetable pathname. The
+    directory must already exist so taking the restore lock has no create/write side
+    effect. Parent-directory aliases are collapsed into the returned canonical path;
+    the shell then pins that directory by file descriptor and checks its inode again
+    at the swap boundary.
+    """
+    requested = Path(data_dir).expanduser()
+    try:
+        requested_stat = requested.lstat()
+    except OSError as exc:
+        raise RecoveryError(f"restore target is unavailable: {requested}") from exc
+    if stat.S_ISLNK(requested_stat.st_mode):
+        raise RecoveryError(
+            f"refusing symlinked restore data dir {requested}: use its canonical directory path"
+        )
+    if not stat.S_ISDIR(requested_stat.st_mode):
+        raise RecoveryError(f"restore target is not a directory: {requested}")
+    return assert_safe_restore_target(
+        requested,
+        allow_production=allow_production,
+        correlation_id=correlation_id,
+    )
+
+
 def free_space_bytes(path: str | Path) -> int:
     """Bytes free on the filesystem that holds *path*.
 
@@ -324,14 +370,22 @@ def file_sha256(path: Path, *, chunk: int = 1024 * 1024) -> str:
 
 
 def media_inventory(media_dir: str | Path, *, max_files: int = 500_000) -> list[MediaBlob]:
-    """Walk *media_dir* and return relative paths with size + sha256."""
+    """Walk *media_dir* and return relative paths with size + sha256.
+
+    Missing roots and inventories larger than ``max_files`` are refusals. Returning
+    a partial list would let an incomplete media backup masquerade as complete.
+    """
     root = Path(media_dir)
     if not root.is_dir():
-        return []
+        raise RecoveryError(f"media_inventory.root_missing:{root}")
+    if max_files < 1:
+        raise ValueError("max_files must be positive")
     out: list[MediaBlob] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
+        if len(out) >= max_files:
+            raise RecoveryError(f"media_inventory.limit_exceeded:{max_files}")
         rel = str(path.relative_to(root)).replace("\\", "/")
         out.append(
             MediaBlob(
@@ -340,26 +394,28 @@ def media_inventory(media_dir: str | Path, *, max_files: int = 500_000) -> list[
                 sha256=file_sha256(path),
             )
         )
-        if len(out) >= max_files:
-            break
     return out
 
 
 def db_media_refs(conn: sqlite3.Connection) -> list[DbMediaRef]:
-    """All image storage keys the database expects to find in media storage."""
+    """All image storage keys the database expects to find in media storage.
+
+    A missing or malformed expected table is fatal. An empty list is reserved for
+    a successfully queried database that genuinely has no image rows.
+    """
     try:
         rows = conn.execute(
             "SELECT id, tenant_id, gallery_id, storage_key, thumb_key, bytes "
             "FROM images ORDER BY id"
         ).fetchall()
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as exc:
+        raise RecoveryError(f"schema_query:images:{type(exc).__name__}") from exc
     refs: list[DbMediaRef] = []
     for r in rows:
         d = dict(r)
         key = (d.get("storage_key") or "").strip()
         if not key:
-            continue
+            raise RecoveryError("schema_data:images.storage_key_missing")
         thumb = d.get("thumb_key")
         refs.append(
             DbMediaRef(
@@ -403,8 +459,13 @@ def check_db_media_consistency(
         raise ValueError("checksum=True requires expected_checksums (use media_checksum_map)")
 
     root = Path(media_dir)
-    refs = db_media_refs(conn)
-    report = ConsistencyReport(image_rows=len(refs))
+    report = ConsistencyReport()
+    try:
+        refs = db_media_refs(conn)
+    except RecoveryError as exc:
+        refs = []
+        report.query_errors.append(str(exc))
+    report.image_rows = len(refs)
 
     try:
         tenants = [r[0] for r in conn.execute("SELECT id FROM tenants ORDER BY id")]
@@ -413,8 +474,8 @@ def check_db_media_consistency(
         report.published_gallery_count = int(
             conn.execute("SELECT COUNT(*) FROM galleries WHERE status = 'published'").fetchone()[0]
         )
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        report.query_errors.append(f"schema_query:tenants_or_galleries:{type(exc).__name__}")
 
     expected_keys: set[str] = set()
     keys_to_hash: list[str] = []
@@ -530,8 +591,19 @@ def assert_supported_schema(
         raise RecoveryError(
             "not a Hestia database: missing schema_migrations table — refuse restore"
         )
-    version = schema_version(conn)
-    if version is None:
+    try:
+        rows = conn.execute(
+            "SELECT version, name FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        structured_diag(
+            "recovery.schema.ledger_unreadable",
+            correlation_id=cid,
+            level=logging.ERROR,
+            error_type=type(exc).__name__,
+        )
+        raise RecoveryError("migration ledger is unreadable — refuse restore") from exc
+    if not rows:
         structured_diag(
             "recovery.schema.missing",
             correlation_id=cid,
@@ -540,24 +612,77 @@ def assert_supported_schema(
         raise RecoveryError(
             "database has an empty schema_migrations ledger — not a usable Hestia backup"
         )
+
     if known_versions is None:
         from .db import discover_migrations
 
-        known_versions = {v for v, _name, _path in discover_migrations()}
-    if version not in known_versions:
+        discovered = discover_migrations()
+        known_order = [version for version, _name, _path in discovered]
+        known_names = {version: name for version, name, _path in discovered}
+    else:
+        known_order = sorted(known_versions)
+        known_names = None
+    known_set = set(known_order)
+
+    applied: list[tuple[str, str]] = []
+    for row in rows:
+        raw_version, raw_name = row[0], row[1]
+        if (
+            not isinstance(raw_version, str)
+            or not raw_version
+            or not isinstance(raw_name, str)
+            or not raw_name
+        ):
+            raise RecoveryError("migration ledger contains a malformed row — refuse restore")
+        applied.append((raw_version, raw_name))
+
+    applied_versions = [version for version, _name in applied]
+    if len(applied_versions) != len(set(applied_versions)):
+        raise RecoveryError("migration ledger contains duplicate versions — refuse restore")
+    unknown = sorted(set(applied_versions) - known_set)
+    if unknown:
         structured_diag(
             "recovery.schema.unsupported",
             correlation_id=cid,
             level=logging.ERROR,
-            schema_version=version,
-            known_count=len(known_versions),
+            unknown_count=len(unknown),
+            known_count=len(known_order),
         )
         raise RecoveryError(
-            f"unsupported schema version {version!r}: this release only knows "
-            f"{len(known_versions)} migration versions; refuse restore rather than "
+            "unsupported schema version in migration ledger: this release only knows "
+            f"{len(known_order)} migration versions; refuse restore rather than "
             "silently run against an unknown schema"
         )
-    return version
+
+    index_by_version = {version: index for index, version in enumerate(known_order)}
+    head_index = max(index_by_version[version] for version in applied_versions)
+    expected_prefix = known_order[: head_index + 1]
+    missing_prefix = [version for version in expected_prefix if version not in applied_versions]
+    if missing_prefix:
+        structured_diag(
+            "recovery.schema.ledger_gap",
+            correlation_id=cid,
+            level=logging.ERROR,
+            missing_count=len(missing_prefix),
+        )
+        raise RecoveryError("migration ledger gap below its applied head — refuse restore")
+
+    if known_names is not None:
+        mismatches = [
+            version
+            for version, name in applied
+            if known_names.get(version) is not None and known_names[version] != name
+        ]
+        if mismatches:
+            structured_diag(
+                "recovery.schema.name_mismatch",
+                correlation_id=cid,
+                level=logging.ERROR,
+                mismatch_count=len(mismatches),
+            )
+            raise RecoveryError("migration ledger name mismatch — refuse restore")
+
+    return known_order[head_index]
 
 
 def assert_restorable_backup(
@@ -618,6 +743,465 @@ def assert_restorable_backup(
     return version
 
 
+# ── Recovery manifest (DB snapshot bound to referenced local media) ─────────
+
+
+def manifest_path_for_backup(backup_path: str | Path) -> Path:
+    """Return the mandatory sidecar path for *backup_path*."""
+    path = Path(backup_path)
+    return path.with_name(path.name + MANIFEST_FILENAME_SUFFIX)
+
+
+def _valid_nonnegative_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _media_path(root: Path, relative_path: str) -> Path:
+    """Resolve one manifest/DB media key without permitting root escape."""
+    if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+        raise RecoveryError("manifest.corrupt:media_path")
+    pure = PurePosixPath(relative_path)
+    if pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts):
+        raise RecoveryError("manifest.corrupt:media_path")
+    resolved_root = root.resolve()
+    resolved = (resolved_root / Path(*pure.parts)).resolve()
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise RecoveryError("manifest.corrupt:media_path") from exc
+    return resolved
+
+
+def _stable_file_record(path: Path, *, reason: str) -> dict[str, Any]:
+    """Hash a regular file and refuse if it changed while being read."""
+    if not path.is_file():
+        raise RecoveryError(f"{reason}.missing")
+    before = path.stat()
+    digest = file_sha256(path)
+    after = path.stat()
+    identity_before = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    identity_after = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    if identity_before != identity_after:
+        raise RecoveryError(f"{reason}.changed_during_inventory")
+    return {"sha256": digest, "size_bytes": int(after.st_size)}
+
+
+def _db_referenced_media(
+    db_path: str | Path,
+) -> tuple[str, dict[str, int | None]]:
+    """Return supported schema and exact original/thumbnail keys from a DB snapshot."""
+    path = Path(db_path)
+    schema = assert_restorable_backup(path)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        refs = db_media_refs(conn)
+    finally:
+        conn.close()
+
+    keys: dict[str, int | None] = {}
+    for ref in refs:
+        previous = keys.get(ref.storage_key)
+        if previous is not None and ref.bytes is not None and previous != ref.bytes:
+            raise RecoveryError("manifest.db_conflicting_media_size")
+        keys[ref.storage_key] = ref.bytes
+        if ref.thumb_key:
+            keys.setdefault(ref.thumb_key, None)
+    return schema, keys
+
+
+def _generation_id(
+    db_sha256: str,
+    unpacked_db_sha256: str,
+    media_files: dict[str, Any],
+) -> str:
+    evidence = json.dumps(
+        {
+            "db_sha256": db_sha256,
+            "unpacked_db_sha256": unpacked_db_sha256,
+            "media_files": media_files,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(evidence).hexdigest()
+
+
+def build_backup_manifest(
+    *,
+    db_artifact: str | Path,
+    unpacked_db: str | Path,
+    media_dir: str | Path,
+    artifact_filename: str | None = None,
+    max_files: int = 500_000,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Build fail-closed evidence for a DB snapshot and its referenced local media.
+
+    This binds the compressed DB bytes to every original/thumbnail referenced by
+    that DB snapshot. It does not copy media or claim an atomic off-site snapshot.
+    A file that disappears, changes while hashing, or exceeds the inventory bound
+    aborts the backup before its final artifact is published.
+    """
+    cid = correlation_id or new_correlation_id()
+    artifact = Path(db_artifact)
+    if not artifact.is_file():
+        raise RecoveryError("manifest.db_missing")
+    if artifact.stat().st_size <= 0:
+        raise RecoveryError("manifest.db_empty")
+    root = Path(media_dir)
+    if not root.is_dir():
+        raise RecoveryError("manifest.media_root_missing")
+    if max_files < 1:
+        raise ValueError("max_files must be positive")
+
+    schema, expected = _db_referenced_media(unpacked_db)
+    if len(expected) > max_files:
+        raise RecoveryError(f"manifest.media_limit_exceeded:{max_files}")
+
+    files: dict[str, dict[str, Any]] = {}
+    for key in sorted(expected):
+        media_path = _media_path(root, key)
+        record = _stable_file_record(media_path, reason="manifest.media")
+        db_size = expected[key]
+        if db_size is not None and db_size > 0 and record["size_bytes"] != db_size:
+            raise RecoveryError("manifest.media_size_mismatch")
+        files[key] = record
+
+    db_record = _stable_file_record(artifact, reason="manifest.db")
+    unpacked_record = _stable_file_record(Path(unpacked_db), reason="manifest.unpacked_db")
+    filename = artifact_filename or artifact.name
+    if Path(filename).name != filename or filename in ("", ".", ".."):
+        raise RecoveryError("manifest.corrupt:db.filename")
+    manifest: dict[str, Any] = {
+        "format_version": MANIFEST_FORMAT_VERSION,
+        "generation_id": _generation_id(
+            db_record["sha256"],
+            unpacked_record["sha256"],
+            files,
+        ),
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": schema,
+        "evidence_scope": "db_snapshot_and_referenced_local_media",
+        "db": {
+            "filename": filename,
+            "unpacked_sha256": unpacked_record["sha256"],
+            "unpacked_size_bytes": unpacked_record["size_bytes"],
+            **db_record,
+        },
+        "media": {
+            "storage_backend": "local",
+            "snapshot_kind": "db_referenced_files",
+            "file_count": len(files),
+            "total_bytes": sum(item["size_bytes"] for item in files.values()),
+            "files": files,
+        },
+    }
+    validate_backup_manifest(manifest)
+    structured_diag(
+        "recovery.manifest.built",
+        correlation_id=cid,
+        generation_id=manifest["generation_id"],
+        schema_version=schema,
+        media_file_count=len(files),
+        db_size_bytes=db_record["size_bytes"],
+        evidence_scope=manifest["evidence_scope"],
+    )
+    return manifest
+
+
+def validate_backup_manifest(manifest: Any) -> dict[str, Any]:
+    """Validate all manifest fields and internal counts; return the same dict."""
+    if not isinstance(manifest, dict):
+        raise RecoveryError("manifest.corrupt:not_object")
+    if manifest.get("format_version") != MANIFEST_FORMAT_VERSION:
+        raise RecoveryError("manifest.unsupported_format")
+    for key in (
+        "generation_id",
+        "created_at",
+        "schema_version",
+        "evidence_scope",
+        "db",
+        "media",
+    ):
+        if key not in manifest:
+            raise RecoveryError(f"manifest.incomplete:{key}")
+
+    generation = manifest["generation_id"]
+    if not isinstance(generation, str) or _GENERATION_RE.fullmatch(generation) is None:
+        raise RecoveryError("manifest.corrupt:generation_id")
+    created_at = manifest["created_at"]
+    if not isinstance(created_at, str):
+        raise RecoveryError("manifest.corrupt:created_at")
+    try:
+        parsed_created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RecoveryError("manifest.corrupt:created_at") from exc
+    if parsed_created.tzinfo is None:
+        raise RecoveryError("manifest.corrupt:created_at")
+    if not isinstance(manifest["schema_version"], str) or not manifest["schema_version"]:
+        raise RecoveryError("manifest.corrupt:schema_version")
+    if manifest["evidence_scope"] != "db_snapshot_and_referenced_local_media":
+        raise RecoveryError("manifest.corrupt:evidence_scope")
+
+    db = manifest["db"]
+    media = manifest["media"]
+    if not isinstance(db, dict) or not isinstance(media, dict):
+        raise RecoveryError("manifest.corrupt:db_or_media_not_object")
+    for key in (
+        "filename",
+        "sha256",
+        "size_bytes",
+        "unpacked_sha256",
+        "unpacked_size_bytes",
+    ):
+        if key not in db:
+            raise RecoveryError(f"manifest.incomplete:db.{key}")
+    filename = db["filename"]
+    if not isinstance(filename, str) or Path(filename).name != filename or not filename:
+        raise RecoveryError("manifest.corrupt:db.filename")
+    if not isinstance(db["sha256"], str) or _SHA256_RE.fullmatch(db["sha256"]) is None:
+        raise RecoveryError("manifest.corrupt:db.sha256")
+    if (
+        not isinstance(db["unpacked_sha256"], str)
+        or _SHA256_RE.fullmatch(db["unpacked_sha256"]) is None
+    ):
+        raise RecoveryError("manifest.corrupt:db.unpacked_sha256")
+    if not _valid_nonnegative_int(db["size_bytes"]) or db["size_bytes"] == 0:
+        raise RecoveryError("manifest.corrupt:db.size_bytes")
+    if not _valid_nonnegative_int(db["unpacked_size_bytes"]) or db["unpacked_size_bytes"] == 0:
+        raise RecoveryError("manifest.corrupt:db.unpacked_size_bytes")
+
+    if media.get("storage_backend") != "local":
+        raise RecoveryError("manifest.unsupported_media_backend")
+    if media.get("snapshot_kind") != "db_referenced_files":
+        raise RecoveryError("manifest.corrupt:media.snapshot_kind")
+    files = media.get("files")
+    if not isinstance(files, dict):
+        raise RecoveryError("manifest.incomplete:media.files")
+    if not _valid_nonnegative_int(media.get("file_count")):
+        raise RecoveryError("manifest.corrupt:media.file_count")
+    if not _valid_nonnegative_int(media.get("total_bytes")):
+        raise RecoveryError("manifest.corrupt:media.total_bytes")
+
+    computed_total = 0
+    for relative_path, record in files.items():
+        _media_path(Path("/manifest-validation-root"), relative_path)
+        if not isinstance(record, dict):
+            raise RecoveryError("manifest.corrupt:media_entry")
+        if (
+            not isinstance(record.get("sha256"), str)
+            or _SHA256_RE.fullmatch(record["sha256"]) is None
+        ):
+            raise RecoveryError("manifest.corrupt:media.sha256")
+        if not _valid_nonnegative_int(record.get("size_bytes")):
+            raise RecoveryError("manifest.corrupt:media.size_bytes")
+        computed_total += record["size_bytes"]
+    if media["file_count"] != len(files):
+        raise RecoveryError(
+            f"manifest.corrupt:media.file_count:declared={media['file_count']}:actual={len(files)}"
+        )
+    if media["total_bytes"] != computed_total:
+        raise RecoveryError(
+            "manifest.corrupt:media.total_bytes:"
+            f"declared={media['total_bytes']}:actual={computed_total}"
+        )
+    expected_generation = _generation_id(
+        db["sha256"],
+        db["unpacked_sha256"],
+        files,
+    )
+    if generation != expected_generation:
+        raise RecoveryError("manifest.corrupt:generation_id_mismatch")
+    return manifest
+
+
+def load_backup_manifest(path: str | Path) -> dict[str, Any]:
+    """Read and structurally validate a recovery manifest."""
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        raise RecoveryError(f"manifest.missing:{manifest_path.name}")
+    if manifest_path.stat().st_size == 0:
+        raise RecoveryError(f"manifest.empty:{manifest_path.name}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RecoveryError(f"manifest.corrupt:{type(exc).__name__}") from exc
+    return validate_backup_manifest(data)
+
+
+def write_backup_manifest(manifest: dict[str, Any], path: str | Path) -> Path:
+    """Validate and write a deterministic JSON manifest."""
+    validate_backup_manifest(manifest)
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return output
+
+
+def verify_backup_set(
+    *,
+    db_artifact: str | Path,
+    manifest: dict[str, Any] | str | Path,
+    media_dir: str | Path,
+    unpacked_db: str | Path | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify a DB artifact, manifest, and referenced local media before restore."""
+    cid = correlation_id or new_correlation_id()
+    document = (
+        validate_backup_manifest(manifest)
+        if isinstance(manifest, dict)
+        else load_backup_manifest(manifest)
+    )
+    artifact = Path(db_artifact)
+    actual_db = _stable_file_record(artifact, reason="manifest.db")
+    if actual_db["size_bytes"] != document["db"]["size_bytes"]:
+        raise RecoveryError("manifest.db_size_mismatch")
+    if actual_db["sha256"] != document["db"]["sha256"]:
+        raise RecoveryError("manifest.db_checksum_mismatch")
+
+    root = Path(media_dir)
+    if not root.is_dir():
+        raise RecoveryError("manifest.media_root_missing")
+    for relative_path, expected in document["media"]["files"].items():
+        actual = _stable_file_record(
+            _media_path(root, relative_path),
+            reason="manifest.media",
+        )
+        if actual["size_bytes"] != expected["size_bytes"]:
+            raise RecoveryError("manifest.media_size_mismatch")
+        if actual["sha256"] != expected["sha256"]:
+            raise RecoveryError("manifest.media_checksum_mismatch")
+
+    if unpacked_db is not None:
+        actual_unpacked = _stable_file_record(
+            Path(unpacked_db),
+            reason="manifest.unpacked_db",
+        )
+        if actual_unpacked["size_bytes"] != document["db"]["unpacked_size_bytes"]:
+            raise RecoveryError("manifest.unpacked_db_size_mismatch")
+        if actual_unpacked["sha256"] != document["db"]["unpacked_sha256"]:
+            raise RecoveryError("manifest.unpacked_db_checksum_mismatch")
+        schema, expected_keys = _db_referenced_media(unpacked_db)
+        manifest_keys = set(document["media"]["files"])
+        if set(expected_keys) != manifest_keys:
+            raise RecoveryError("manifest.db_media_reference_set_mismatch")
+        if schema != document["schema_version"]:
+            raise RecoveryError("manifest.schema_version_mismatch")
+        for key, db_size in expected_keys.items():
+            if (
+                db_size is not None
+                and db_size > 0
+                and document["media"]["files"][key]["size_bytes"] != db_size
+            ):
+                raise RecoveryError("manifest.db_media_size_mismatch")
+
+    summary = {
+        "ok": True,
+        "generation_id": document["generation_id"],
+        "schema_version": document["schema_version"],
+        "media_file_count": document["media"]["file_count"],
+        "evidence_scope": document["evidence_scope"],
+        "correlation_id": cid,
+    }
+    structured_diag(
+        "recovery.manifest.verified",
+        correlation_id=cid,
+        generation_id=summary["generation_id"],
+        schema_version=summary["schema_version"],
+        media_file_count=summary["media_file_count"],
+        evidence_scope=summary["evidence_scope"],
+        ok=True,
+    )
+    return summary
+
+
+def regular_file_identity(path: str | Path) -> str:
+    """Return a stable identity token for one regular file."""
+    candidate = Path(path)
+    try:
+        info = candidate.stat()
+    except OSError as exc:
+        raise RecoveryError("restore_candidate.missing") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise RecoveryError("restore_candidate.not_regular")
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+
+
+def verified_database_fingerprint(
+    db_path: str | Path,
+    *,
+    expected_identity: str | None = None,
+    expected_sha256: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Fingerprint one valid Hestia DB and refuse identity/content drift."""
+    cid = correlation_id or new_correlation_id()
+    path = Path(db_path)
+    before_identity = regular_file_identity(path)
+    if expected_identity is not None and before_identity != expected_identity:
+        raise RecoveryError("recovery_database.identity_changed")
+    record = _stable_file_record(path, reason="recovery_database")
+    if expected_sha256 is not None and record["sha256"] != expected_sha256:
+        raise RecoveryError("recovery_database.checksum_changed")
+    version = assert_restorable_backup(path, correlation_id=cid)
+    after_identity = regular_file_identity(path)
+    if after_identity != before_identity:
+        raise RecoveryError("recovery_database.changed_during_verification")
+    if expected_identity is not None and after_identity != expected_identity:
+        raise RecoveryError("recovery_database.identity_changed")
+    return {
+        "identity": after_identity,
+        "sha256": record["sha256"],
+        "size_bytes": record["size_bytes"],
+        "schema_version": version,
+    }
+
+
+def verify_unpacked_restore_candidate(
+    db_path: str | Path,
+    manifest: dict[str, Any] | str | Path,
+    *,
+    pinned_identity: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Revalidate the exact unpacked DB immediately before and after its swap."""
+    cid = correlation_id or new_correlation_id()
+    document = (
+        validate_backup_manifest(manifest)
+        if isinstance(manifest, dict)
+        else load_backup_manifest(manifest)
+    )
+    before_identity = regular_file_identity(db_path)
+    if pinned_identity is not None and before_identity != pinned_identity:
+        raise RecoveryError("restore_candidate.identity_changed")
+    actual = _stable_file_record(Path(db_path), reason="restore_candidate")
+    if actual["size_bytes"] != document["db"]["unpacked_size_bytes"]:
+        raise RecoveryError("restore_candidate.size_mismatch")
+    if actual["sha256"] != document["db"]["unpacked_sha256"]:
+        raise RecoveryError("restore_candidate.checksum_mismatch")
+    version = assert_restorable_backup(db_path, correlation_id=cid)
+    if version != document["schema_version"]:
+        raise RecoveryError("restore_candidate.schema_version_mismatch")
+    after_identity = regular_file_identity(db_path)
+    if after_identity != before_identity:
+        raise RecoveryError("restore_candidate.changed_during_verification")
+    if pinned_identity is not None and after_identity != pinned_identity:
+        raise RecoveryError("restore_candidate.identity_changed")
+    return {
+        "ok": True,
+        "identity": after_identity,
+        "sha256": actual["sha256"],
+        "size_bytes": actual["size_bytes"],
+        "schema_version": version,
+        "correlation_id": cid,
+    }
+
+
 def tenant_ownership_ok(conn: sqlite3.Connection) -> list[str]:
     """Return codes for cross-tenant ownership violations (empty = clean)."""
     failures: list[str] = []
@@ -642,7 +1226,8 @@ def tenant_ownership_ok(conn: sqlite3.Connection) -> list[str]:
     for code, sql in checks:
         try:
             n = int(conn.execute(sql).fetchone()[0])
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            failures.append(f"schema_query:{code}:{type(exc).__name__}")
             continue
         if n:
             failures.append(f"{code}:{n}")
@@ -870,8 +1455,111 @@ def _cli(argv: list[str] | None = None) -> int:
     )
     c.add_argument("--json-out", type=Path, default=None)
 
+    mb = sub.add_parser(
+        "manifest-build",
+        help="Build mandatory DB + referenced-local-media recovery evidence",
+    )
+    mb.add_argument("db_artifact", type=Path)
+    mb.add_argument("unpacked_db", type=Path)
+    mb.add_argument("--media-dir", type=Path, required=True)
+    mb.add_argument("--artifact-filename", default=None)
+    mb.add_argument("--max-files", type=int, default=500_000)
+    mb.add_argument("--json-out", type=Path, required=True)
+    mb.add_argument("--correlation-id", default=None)
+
+    mv = sub.add_parser(
+        "manifest-verify",
+        help="Verify DB artifact, manifest, DB references, and local media",
+    )
+    mv.add_argument("db_artifact", type=Path)
+    mv.add_argument("manifest", type=Path)
+    mv.add_argument("--media-dir", type=Path, required=True)
+    mv.add_argument("--unpacked-db", type=Path, default=None)
+    mv.add_argument("--correlation-id", default=None)
+
+    pin = sub.add_parser(
+        "candidate-pin",
+        help="Print a regular-file identity token for an unpacked restore candidate",
+    )
+    pin.add_argument("db_path", type=Path)
+
+    candidate = sub.add_parser(
+        "candidate-verify",
+        help="Verify unpacked DB hash, identity, integrity, and schema at the swap boundary",
+    )
+    candidate.add_argument("db_path", type=Path)
+    candidate.add_argument("manifest", type=Path)
+    candidate.add_argument("--identity", default=None)
+    candidate.add_argument("--correlation-id", default=None)
+
     args = parser.parse_args(argv)
     cid = getattr(args, "correlation_id", None) or new_correlation_id()
+
+    if args.cmd == "candidate-pin":
+        try:
+            identity = regular_file_identity(args.db_path)
+        except (OSError, RecoveryError) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 1
+        print(identity)
+        return 0
+
+    if args.cmd == "candidate-verify":
+        try:
+            result = verify_unpacked_restore_candidate(
+                args.db_path,
+                args.manifest,
+                pinned_identity=args.identity,
+                correlation_id=cid,
+            )
+        except (OSError, RecoveryError, sqlite3.Error, ValueError) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
+
+    if args.cmd == "manifest-build":
+        try:
+            manifest = build_backup_manifest(
+                db_artifact=args.db_artifact,
+                unpacked_db=args.unpacked_db,
+                media_dir=args.media_dir,
+                artifact_filename=args.artifact_filename,
+                max_files=args.max_files,
+                correlation_id=cid,
+            )
+            write_backup_manifest(manifest, args.json_out)
+        except (OSError, RecoveryError, sqlite3.Error, ValueError) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "generation_id": manifest["generation_id"],
+                    "media_file_count": manifest["media"]["file_count"],
+                    "evidence_scope": manifest["evidence_scope"],
+                    "correlation_id": cid,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if args.cmd == "manifest-verify":
+        try:
+            result = verify_backup_set(
+                db_artifact=args.db_artifact,
+                manifest=args.manifest,
+                media_dir=args.media_dir,
+                unpacked_db=args.unpacked_db,
+                correlation_id=cid,
+            )
+        except (OSError, RecoveryError, sqlite3.Error, ValueError) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
 
     if args.cmd == "check-target":
         try:

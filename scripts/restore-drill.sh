@@ -80,6 +80,7 @@ if [[ "${#backups[@]}" -ne 1 ]]; then
 fi
 COPIED="$ROOT/copied-backup.db.gz"
 cp "${backups[0]}" "$COPIED"
+cp "${backups[0]}.manifest.json" "$COPIED.manifest.json"
 
 # Off-site media half of the story: copy media into the restore target as a
 # stand-in for rclone restore of the media tree (no real remote required).
@@ -192,7 +193,8 @@ synthetic_elapsed_ms = int((time.monotonic() - drill_start) * 1000)
 print(
     f"restore drill OK: integrity=ok, migration={report['schema_version']}, "
     f"tenants={report['tenant_count']}, galleries={report['gallery_count']}, "
-    f"images={report['image_count']}, media_ok=1, safety_copy=ok, "
+    f"images={report['image_count']}, media_ok=1, generation_manifest=ok, "
+    f"safety_copy=ok, "
     f"synthetic_elapsed_ms={synthetic_elapsed_ms}, verify_elapsed_ms={report['elapsed_ms']}, "
     f"artifact_age_s={report['rpo_seconds']}, measurement_kind={report['measurement_kind']}, "
     f"correlation_id={cid} "
